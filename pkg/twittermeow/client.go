@@ -17,10 +17,12 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/google/uuid"
-	"github.com/imroc/req/v3"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exslices"
 
+	linktransport "github.com/havenms/bridge-linktransport"
+
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/cookies"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/endpoints"
@@ -70,7 +72,10 @@ type Client struct {
 	LogRedactedLoginResponses bool
 	jetfuelLoginIdentifier    string
 
-	defaultTransport *req.Transport
+	// defaultTransport is the transport of every request: CommSync Link once
+	// UseLink ran, and a transport that refuses every request before that.
+	defaultTransport http.RoundTripper
+	link             *linktransport.Transport
 	proxy            atomic.Pointer[proxyState]
 	websocketHTTP    *http.Client
 
@@ -111,7 +116,9 @@ const (
 )
 
 func NewClient(cookies *cookies.Cookies, store crypto.KeyStore, logger zerolog.Logger) *Client {
-	defaultTransport := req.NewClient().ImpersonateChrome().DisableHTTP3().GetTransport()
+	// CommSync: no request leaves from the bridge. The client refuses every
+	// request until UseLink points it at CommSync Link.
+	defaultTransport := commsync.Refusing
 	cli := Client{
 		HTTP: &http.Client{
 			Transport: defaultTransport,
@@ -123,10 +130,7 @@ func NewClient(cookies *cookies.Cookies, store crypto.KeyStore, logger zerolog.L
 	}
 
 	cli.HTTP.CheckRedirect = cli.checkRedirect
-	defaultTransport.SetProxy(cli.proxyFunc)
-	wsTransport := http.DefaultTransport.(*http.Transport).Clone()
-	wsTransport.Proxy = cli.proxyFunc
-	cli.websocketHTTP = &http.Client{Transport: wsTransport, Timeout: defaultHTTPTimeout}
+	cli.websocketHTTP = commsync.NewLinkClient(commsync.Refusing, defaultHTTPTimeout)
 
 	cli.polling = cli.newPollingClient()
 	cli.stream = cli.newStreamClient()
@@ -219,8 +223,26 @@ func (c *Client) swapProxy(state *proxyState) {
 	if old != nil && old.addr == state.addr && old.required == state.required {
 		return
 	}
-	c.defaultTransport.CloseIdleConnections()
+	if closer, ok := c.defaultTransport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 	c.websocketHTTP.CloseIdleConnections()
+}
+
+// UseLink sends every request of the client through CommSync Link: the
+// HTTP requests, the event stream, and the XChat WebSocket. A proxy setting
+// has no effect after it.
+func (c *Client) UseLink(link *linktransport.Transport) {
+	c.link = link
+	c.defaultTransport = link
+	c.HTTP.Transport = link
+	c.HTTP.Timeout = defaultHTTPTimeout
+	c.websocketHTTP = commsync.NewWebSocketClient(link, defaultHTTPTimeout)
+}
+
+// Link is the link of the client, or nil before UseLink.
+func (c *Client) Link() *linktransport.Transport {
+	return c.link
 }
 
 // RequireProxy makes requests to X and the XChat websocket fail until SetProxy is called.
@@ -247,7 +269,9 @@ func (c *Client) SetProxy(proxyAddr string) error {
 }
 
 func (c *Client) SetLoginHTTPTransport(transport http.RoundTripper) {
-	if transport == nil {
+	// CommSync: a client on the link keeps it. A login transport from the
+	// caller would be a second way out.
+	if transport == nil || c.link != nil {
 		c.HTTP.Transport = c.defaultTransport
 		c.HTTP.Timeout = defaultHTTPTimeout
 		return

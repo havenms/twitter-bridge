@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	linktransport "github.com/havenms/bridge-linktransport"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/exsync"
 
@@ -120,7 +121,9 @@ func (sc *StreamClient) start(ctx context.Context, cancelPtr *context.CancelFunc
 	sc.lock.Unlock()
 	eventsURL.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, eventsURL.String(), nil)
+	// CommSync: the link ends a stream that sends nothing for this long, so
+	// a stream that went silent reconnects instead of hanging.
+	req, err := http.NewRequestWithContext(linktransport.WithIdleTimeout(ctx, streamIdleSeconds), http.MethodGet, eventsURL.String(), nil)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err)
 		return

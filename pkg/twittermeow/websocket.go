@@ -330,6 +330,9 @@ func waitForXChatReconnect(ctx context.Context, delay time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	case <-ReconnectWake(ctx):
+		// CommSync: the person's computer came online; retry now.
+		return true
 	}
 }
 

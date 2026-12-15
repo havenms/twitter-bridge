@@ -36,6 +36,8 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/noise"
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/requests"
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/types"
+
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 )
 
 const (
@@ -71,7 +73,9 @@ type Session struct {
 // NewClient creates a new realm client.
 func NewClient(realm types.Realm, httpClient *http.Client, authTokenProvider AuthTokenProvider, logger zerolog.Logger) *Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		// CommSync: no default way out; the caller passes the realm client
+		// (commsync.NewRealmClient).
+		httpClient = commsync.NewLinkClient(commsync.Refusing, 30*time.Second)
 	}
 	return &Client{
 		realm:             realm,

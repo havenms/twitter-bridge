@@ -35,6 +35,8 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/realm"
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/requests"
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo/secretsharing"
+
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 )
 
 // Client is used to recover PIN-protected secrets from Juicebox realms.
@@ -50,7 +52,9 @@ type Client struct {
 // NewClient creates a new Juicebox client.
 func NewClient(config *Configuration, authTokens map[string]AuthToken, httpClient *http.Client, logger zerolog.Logger) (*Client, error) {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		// CommSync: no default way out; the caller passes the realm client
+		// (commsync.NewRealmClient).
+		httpClient = commsync.NewLinkClient(commsync.Refusing, 0)
 	}
 
 	normalizedConfig, err := NormalizeConfiguration(config)
