@@ -41,6 +41,7 @@ type Link struct {
 	mu       sync.Mutex
 	cancel   context.CancelFunc
 	wake     chan struct{}
+	woken    chan struct{}
 	onOnline func()
 }
 
@@ -79,6 +80,10 @@ func (l *Link) Watch(ctx context.Context, onOnline func()) {
 				}
 				l.mu.Lock()
 				fn := l.onOnline
+				if l.woken != nil {
+					close(l.woken)
+					l.woken = nil
+				}
 				l.mu.Unlock()
 				if fn != nil {
 					fn()
@@ -111,4 +116,18 @@ func (l *Link) Wake() <-chan struct{} {
 // RetryWait is the wait before connect attempt n after a link error.
 func RetryWait(attempt int) time.Duration {
 	return time.Duration(1<<min(attempt, LinkRetryAttempts)) * time.Second
+}
+
+// Woken is a channel that closes at the next online edge. Every waiter
+// sees the edge, unlike Wake, which wakes one.
+func (l *Link) Woken() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.woken == nil {
+		l.woken = make(chan struct{})
+	}
+	return l.woken
 }

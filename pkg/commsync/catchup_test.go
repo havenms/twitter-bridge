@@ -418,11 +418,24 @@ func TestLinkWatchWakesAndTriggers(t *testing.T) {
 	l.Watch(context.Background(), func() { mu.Lock(); calls++; mu.Unlock() })
 	l.Watch(context.Background(), func() { mu.Lock(); calls += 10; mu.Unlock() })
 	defer l.Stop()
+	woken1, woken2 := l.Woken(), l.Woken()
 	edges <- linktransport.Presence{Online: true}
 	select {
 	case <-l.Wake():
 	case <-time.After(5 * time.Second):
 		t.Fatal("no wake")
+	}
+	for _, woken := range []<-chan struct{}{woken1, woken2} {
+		select {
+		case <-woken:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a waiter missed the edge")
+		}
+	}
+	select {
+	case <-l.Woken():
+		t.Fatal("a new waiter saw an old edge")
+	default:
 	}
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return calls == 10 })
 	if RetryWait(3) != 8*time.Second || RetryWait(40) != 256*time.Second {
