@@ -34,8 +34,7 @@ var networkSite = regexp.MustCompile(`req\.C\(\)|req\.NewClient\(|http\.DefaultC
 var devTools = []string{}
 
 // knownSites are the network sites of the tree, each with why it cannot
-// reach X except through the link (or, for a Juicebox realm that is not an
-// X host, from the bridge with no X cookie). A new site fails the test until
+// reach X or a Juicebox realm except through the link. A new site fails the test until
 // a person checks it and adds it here.
 var knownSites = map[string]string{
 	// Every twittermeow client starts on the refusing transport; UseLink
@@ -59,8 +58,8 @@ var knownSites = map[string]string{
 	// The sign-in and the loaded login both use the link of the sign-in.
 	"pkg/connector/commsync.go|client.UseLink(commsync.LinkTransport(gatewayURL, t.linkLogin))": "link",
 	"pkg/connector/commsync.go|tc.client.UseLink(tc.commsync.link.Transport)":                   "link",
-	// The Juicebox calls: X hosts through the client's transport (the link),
-	// other realms from the bridge.
+	// The Juicebox calls: every realm through the client's transport (the
+	// link), on any host.
 	"pkg/connector/login.go|return CheckJuiceboxRegistration(ctx, configJSON, authTokens, commsync.NewRealmClient(t.client.HTTP.Transport), logger)":                                "realm",
 	"pkg/connector/login.go|commsync.NewRealmClient(t.client.HTTP.Transport),":                                                                                                      "realm",
 	"pkg/connector/login.go|keys, err := RecoverKeysFromJuicebox(ctx, juiceboxConfigJSON, authTokens, pin, \"\", commsync.NewRealmClient(t.client.HTTP.Transport), juiceboxLogger)": "realm",
@@ -72,9 +71,8 @@ var knownSites = map[string]string{
 	"pkg/commsync/egress.go|func NewLinkClient(link http.RoundTripper, timeout time.Duration) *http.Client {":             "NewLinkClient",
 	"pkg/commsync/egress.go|func NewWebSocketClient(link *linktransport.Transport, timeout time.Duration) *http.Client {": "NewWebSocketClient",
 	"pkg/commsync/egress.go|Transport: &http.Transport{DialTLSContext: link.DialTLSContext, ForceAttemptHTTP2: false},":   "NewWebSocketClient: the link dials",
-	"pkg/commsync/egress.go|pool := http.DefaultTransport.(*http.Transport).Clone()":                                      "the direct pool of RealmTransport",
 	"pkg/commsync/egress.go|func NewRealmClient(link http.RoundTripper) *http.Client {":                                   "NewRealmClient",
-	"pkg/commsync/egress.go|return &http.Client{":                                                                         "NewRealmClient and NewWebSocketClient",
+	"pkg/commsync/egress.go|return &http.Client{":                                                                         "NewRealmClient and NewWebSocketClient (link only)",
 }
 
 func repoRoot(t *testing.T) string {
@@ -89,6 +87,21 @@ func repoRoot(t *testing.T) string {
 // TestNoDirectPathToX fails on a network site that the table does not
 // list, and on a listed site that is gone.
 func TestNoDirectPathToX(t *testing.T) {
+	t.Run("Juicebox realms", func(t *testing.T) {
+		// Every realm X names (and any other host) goes through the link.
+		for _, host := range []string{"realm-b.x.com", "realm-east1.x.com", "realm-west1.x.com", "realm.juicebox.example"} {
+			link := &recorder{}
+			client := NewRealmClient(link)
+			resp, err := client.Post("https://"+host+"/req", "application/json", strings.NewReader("{}"))
+			if err != nil {
+				t.Fatalf("%s: %v", host, err)
+			}
+			_ = resp.Body.Close()
+			if len(link.hosts) != 1 || link.hosts[0] != host {
+				t.Fatalf("%s did not go through the link: %v", host, link.hosts)
+			}
+		}
+	})
 	root := repoRoot(t)
 	found := map[string]bool{}
 	for _, dir := range []string{"pkg", "cmd"} {

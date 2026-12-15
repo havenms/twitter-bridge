@@ -83,14 +83,17 @@ func NewWebSocketClient(link *linktransport.Transport, timeout time.Duration) *h
 	}
 }
 
-// ErrNotRealm is the error of a direct realm call that is not https.
-var ErrNotRealm = errors.New("commsync: a direct Juicebox realm call must use https")
+// ErrNotRealm is the error of a realm call that is not https.
+var ErrNotRealm = errors.New("commsync: a Juicebox realm call must use https")
 
-// RealmTransport sends a realm call: through Link when the realm is on an X
-// host, from the bridge otherwise. Direct is the pool of the second kind.
+// RealmTransport sends a Juicebox realm call through CommSync Link, like
+// every other X request. The realms hold the shares of the X Chat key; X
+// names them at sign-in (today realm-b.x.com, realm-east1.x.com, and
+// realm-west1.x.com). No realm call leaves from the bridge, whatever its
+// host: calls from one server for many users form a pattern X can see.
+// The helper refuses a realm host that is not on the egress list.
 type RealmTransport struct {
-	Link   http.RoundTripper
-	Direct http.RoundTripper
+	Link http.RoundTripper
 }
 
 func (t *RealmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -100,32 +103,20 @@ func (t *RealmTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return nil, ErrNotRealm
 	}
-	if IsXHost(req.URL.Hostname()) {
-		return t.Link.RoundTrip(req)
-	}
 	if req.Header.Get("Cookie") != "" {
-		// A realm call never carries an X cookie; drop one that a caller
-		// added by mistake, so it can never leave from the bridge.
+		// A realm call carries a realm token, never an X cookie.
 		req = req.Clone(req.Context())
 		req.Header.Del("Cookie")
 	}
-	return t.Direct.RoundTrip(req)
+	return t.Link.RoundTrip(req)
 }
 
-// directPool is the one pool that leaves from the bridge: Juicebox realms
-// that are not on an X host.
-var directPool = func() http.RoundTripper {
-	pool := http.DefaultTransport.(*http.Transport).Clone()
-	pool.Proxy = nil
-	pool.ResponseHeaderTimeout = time.Minute
-	return pool
-}()
-
-// NewRealmClient is the http.Client of the Juicebox realm calls. It follows
-// no redirect, so a realm answer can never send the call to another host.
+// NewRealmClient is the http.Client of the Juicebox realm calls, on the
+// link of the login. It follows no redirect, so a realm answer can never
+// send the call to another host.
 func NewRealmClient(link http.RoundTripper) *http.Client {
 	return &http.Client{
-		Transport: &RealmTransport{Link: link, Direct: directPool},
+		Transport: &RealmTransport{Link: link},
 		Timeout:   30 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse

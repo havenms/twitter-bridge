@@ -195,13 +195,14 @@ func (r *recorder) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
 }
 
-func TestRealmTransportRoutes(t *testing.T) {
-	link, direct := &recorder{}, &recorder{}
-	realm := &RealmTransport{Link: link, Direct: direct}
+func TestRealmTransportUsesTheLink(t *testing.T) {
+	link := &recorder{}
+	realm := &RealmTransport{Link: link}
 	for _, raw := range []string{
+		"https://realm-b.x.com/req",
+		"https://realm-east1.x.com/req",
+		"https://realm-west1.x.com/req",
 		"https://realm-1.juicebox.example/req",
-		"https://juicebox.x.com/req",
-		"https://realm-2.juicebox.example/req",
 	} {
 		u, _ := url.Parse(raw)
 		req := &http.Request{Method: http.MethodPost, URL: u, Header: http.Header{"Cookie": {"auth_token=held"}}}
@@ -209,27 +210,24 @@ func TestRealmTransportRoutes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if strings.Join(direct.hosts, ",") != "realm-1.juicebox.example,realm-2.juicebox.example" {
-		t.Fatalf("direct hosts: %v", direct.hosts)
-	}
-	for _, cookie := range direct.cookies {
-		if cookie != "" {
-			t.Fatal("a direct realm call carried a cookie")
-		}
-	}
-	if strings.Join(link.hosts, ",") != "juicebox.x.com" {
+	if strings.Join(link.hosts, ",") != "realm-b.x.com,realm-east1.x.com,realm-west1.x.com,realm-1.juicebox.example" {
 		t.Fatalf("link hosts: %v", link.hosts)
+	}
+	for _, cookie := range link.cookies {
+		if cookie != "" {
+			t.Fatal("a realm call carried a cookie")
+		}
 	}
 }
 
 func TestRealmTransportRefusesPlainHTTP(t *testing.T) {
-	direct := &recorder{}
-	realm := &RealmTransport{Link: &recorder{}, Direct: direct}
+	link := &recorder{}
+	realm := &RealmTransport{Link: link}
 	u, _ := url.Parse("http://realm.juicebox.example/req")
 	if _, err := realm.RoundTrip(&http.Request{URL: u, Header: http.Header{}}); !errors.Is(err, ErrNotRealm) {
 		t.Fatalf("got %v", err)
 	}
-	if len(direct.hosts) != 0 {
+	if len(link.hosts) != 0 {
 		t.Fatal("a plain http realm call left")
 	}
 }
