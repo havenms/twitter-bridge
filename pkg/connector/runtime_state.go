@@ -43,6 +43,9 @@ func (tc *TwitterClient) notePollingRuntime(evt *types.PollingError) {
 }
 
 func (tc *TwitterClient) noteXChatRuntime(gen uint64, state twittermeow.XChatSocketState, err error) {
+	if tc.isRuntimeGen(gen) {
+		tc.noteStream(state)
+	}
 	link := runtimeLink{}
 	switch state {
 	case twittermeow.XChatSocketBadCredentials:
@@ -116,7 +119,7 @@ func (tc *TwitterClient) sendRuntimeState(state status.BridgeState) {
 	if tc.userLogin == nil {
 		return
 	}
-	tc.userLogin.BridgeState.Send(state)
+	tc.userLogin.BridgeState.Send(tc.fillCommSyncState(state))
 }
 
 func (tc *TwitterClient) runtimeBridgeStateLocked() status.BridgeState {

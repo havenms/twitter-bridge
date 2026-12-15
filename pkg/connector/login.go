@@ -39,6 +39,7 @@ import (
 
 	"go.mau.fi/util/l10n"
 
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 	"go.mau.fi/mautrix-twitter/pkg/juiceboxgo"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
 	twitCookies "go.mau.fi/mautrix-twitter/pkg/twittermeow/cookies"
@@ -61,6 +62,10 @@ type TwitterLogin struct {
 	needsPINSetup     bool
 	useCookieLogin    bool
 	ssoProvider       string
+
+	// linkLogin is the CommSync Link credential of the sign-in. Every X
+	// request of the sign-in goes through the link with it.
+	linkLogin string
 
 	loginHTTPTransport        http.RoundTripper
 	waitingForBrowserIdentity bool
@@ -422,6 +427,9 @@ func wrapTwitterLoginError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if linkErr := commsync.LinkUnavailable(err); linkErr != nil {
+		return linkErr
+	}
 	mapped := ErrLoginUnknown.WithInternalError(err)
 	switch {
 	case errors.Is(err, twittermeow.ErrAccountTemporarilyLocked), errors.Is(err, twittermeow.ErrAccountAccessRequired):
@@ -466,9 +474,8 @@ func (tc *TwitterConnector) GetLoginFlows() []bridgev2.LoginFlow {
 }
 
 func (t *TwitterLogin) StartWithParams(ctx context.Context, params bridgev2.LoginStartParams) (*bridgev2.LoginStep, error) {
-	if params.HTTP != nil {
-		t.loginHTTPTransport = params.HTTP
-	}
+	// CommSync: a transport from the caller is never used. Every request of
+	// the sign-in goes through CommSync Link (useLink).
 	if params.Override != nil {
 		return t.startWithOverride(ctx, params.Override)
 	}
@@ -493,7 +500,7 @@ func (t *TwitterLogin) log() zerolog.Logger {
 func (t *TwitterLogin) newLoginClient() *twittermeow.Client {
 	log := t.log().With().Str("component", "login_twitter_client").Logger()
 	client := twittermeow.NewClient(twitCookies.NewCookies(nil), nil, log)
-	client.SetLoginHTTPTransport(t.loginHTTPTransport) // nil resets if not provided
+	t.useLink(client)
 	client.SetBrowserHeaders(t.browserHeaders)
 	if t.tc != nil {
 		client.LogRedactedLoginResponses = t.tc.Config.LogRedactedLoginResponses
@@ -538,9 +545,10 @@ func (tc *TwitterConnector) CreateLogin(_ context.Context, user *bridgev2.User, 
 	if flowID == "" {
 		flowID = LoginFlowIDCookies
 	}
-	switch flowID {
-	case LoginFlowIDCookies, LoginFlowIDPassword, LoginFlowIDGoogle, LoginFlowIDApple:
-	default:
+	// CommSync: only the cookie flow. The person signs in on the real x.com
+	// page on their own computer (CommSync Link); the other flows send a
+	// password or a token from the bridge.
+	if flowID != LoginFlowIDCookies {
 		return nil, bridgev2.ErrInvalidLoginFlowID
 	}
 	return &TwitterLogin{
@@ -941,9 +949,13 @@ func makePINStep(errorLine l10n.Message, isSetup bool) *bridgev2.LoginStep {
 			instructions = msgStepPINErrorInstructions.Render(l10n.Params{"error": errorLine})
 		}
 	}
+	stepID := LoginStepJuiceboxPIN
+	if isSetup {
+		stepID = LoginStepJuiceboxPINSetup
+	}
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeUserInput,
-		StepID:       LoginStepJuiceboxPIN,
+		StepID:       stepID,
 		Instructions: instructions,
 		UserInputParams: &bridgev2.LoginUserInputParams{
 			Fields: []bridgev2.LoginInputDataField{
@@ -990,6 +1002,9 @@ func (t *TwitterLogin) startWithOverride(ctx context.Context, override *bridgev2
 }
 
 func (t *TwitterLogin) SubmitCookies(ctx context.Context, cookies map[string]string) (*bridgev2.LoginStep, error) {
+	if linkLogin := commsync.TakeLinkLogin(cookies); linkLogin != "" {
+		t.linkLogin = linkLogin
+	}
 	if t.accountAccessClient != nil {
 		client := t.accountAccessClient
 		browserUserID, err := url.QueryUnescape(cookies["twid"])
@@ -1049,7 +1064,7 @@ func (t *TwitterLogin) SubmitCookies(ctx context.Context, cookies map[string]str
 	t.Cookies = cookieStruct.String()
 
 	client := twittermeow.NewClient(cookieStruct, nil, t.User.Log.With().Str("component", "login_twitter_client").Logger())
-	client.SetLoginHTTPTransport(t.loginHTTPTransport)
+	t.useLink(client)
 	if err := t.applyLoginProxy(ctx, client); err != nil {
 		return nil, err
 	}
@@ -1070,11 +1085,18 @@ func (t *TwitterLogin) completeCookieLogin(ctx context.Context, client *twitterm
 	}
 	t.client = client
 	t.profile = profile
-	if _, err = t.ensureClientForPIN(ctx); err != nil {
+	currentUserID, err := t.ensureClientForPIN(ctx)
+	if err != nil {
 		log := t.log()
 		log.Warn().Err(err).Msg("Cookie login did not resolve an X user ID, requesting fresh cookies")
 		t.resetPINClientForLoginRetry()
 		return t.start(ctx)
+	}
+	// CommSync: refuse an account that another user holds before the
+	// passcode, so a wrong passcode try never counts against it.
+	if err = commsync.CheckLoginInUse(ctx, t.tc.br, MakeUserLoginID(currentUserID), t.User); err != nil {
+		t.resetPINClientForLoginRetry()
+		return nil, err
 	}
 	t.persistClientCookiesAndUserID()
 
@@ -1102,7 +1124,7 @@ func (t *TwitterLogin) ensureClientForPIN(ctx context.Context) (string, error) {
 		}
 		cookieStruct := twitCookies.NewCookiesFromString(t.Cookies)
 		t.client = twittermeow.NewClient(cookieStruct, nil, t.log().With().Str("component", "login_twitter_client").Logger())
-		t.client.SetLoginHTTPTransport(t.loginHTTPTransport)
+		t.useLink(t.client)
 		if err := t.applyLoginProxy(ctx, t.client); err != nil {
 			t.client = nil
 			return "", err
@@ -1261,7 +1283,7 @@ func selectRegisteredJuiceboxKey(
 func (t *TwitterLogin) selectRegisteredJuiceboxKey(ctx context.Context, data *response.GetPublicKeysResponse) (response.PublicKeyWithTokenMap, bool, error) {
 	logger := t.User.Log.With().Str("component", "juicebox").Logger()
 	return selectRegisteredJuiceboxKey(ctx, data, func(ctx context.Context, configJSON string, authTokens map[string]string) error {
-		return CheckJuiceboxRegistration(ctx, configJSON, authTokens, t.client.HTTP, logger)
+		return CheckJuiceboxRegistration(ctx, configJSON, authTokens, commsync.NewRealmClient(t.client.HTTP.Transport), logger)
 	})
 }
 
@@ -1362,7 +1384,7 @@ func (t *TwitterLogin) bootstrapJuiceboxPIN(ctx context.Context, pin string) (*K
 		"",
 		bootstrapData.RawSecret,
 		addResp.Data.UserAddPublicKey.TokenMap.MaxGuessCount,
-		t.client.HTTP,
+		commsync.NewRealmClient(t.client.HTTP.Transport),
 		juiceboxLogger,
 	)
 	if err != nil {
@@ -1394,7 +1416,7 @@ func (t *TwitterLogin) recoverJuiceboxPIN(
 		Int("auth_tokens_count", len(authTokens)).
 		Msg("Juicebox recovery parameters")
 
-	keys, err := RecoverKeysFromJuicebox(ctx, juiceboxConfigJSON, authTokens, pin, "", t.client.HTTP, juiceboxLogger)
+	keys, err := RecoverKeysFromJuicebox(ctx, juiceboxConfigJSON, authTokens, pin, "", commsync.NewRealmClient(t.client.HTTP.Transport), juiceboxLogger)
 	if err != nil {
 		if retryStep, handledErr, handled := handleRecoverPasscodeError(err); handled {
 			return nil, "", retryStep, handledErr
@@ -2140,6 +2162,7 @@ func (t *TwitterLogin) submitPINInput(ctx context.Context, input map[string]stri
 		SecretKey:         t.SecretKey,
 		SigningKey:        t.SigningKey,
 		SigningKeyVersion: t.SigningKeyVersion,
+		LinkLogin:         t.linkLogin,
 	}
 	if browserHeaders := t.client.GetBrowserHeaders(); browserHeaders.UserAgent != "" {
 		meta.BrowserHeaders = &browserHeaders
@@ -2170,6 +2193,17 @@ func (t *TwitterLogin) submitPINInput(ctx context.Context, input map[string]stri
 		Name:     strings.TrimSpace(t.profile.Name),
 	}
 	id := MakeUserLoginID(currentUserID)
+	if err = commsync.CheckLoginInUse(ctx, t.tc.br, id, t.User); err != nil {
+		return nil, err
+	}
+	// CommSync: a new sign-in of the same account keeps the catch-up
+	// watermark, so the first pass reads everything since the old session
+	// last synced in full.
+	if existing, err := t.tc.br.GetExistingUserLoginByID(ctx, id); err == nil && existing != nil {
+		if old, ok := existing.Metadata.(*UserLoginMetadata); ok {
+			meta.CommSyncSyncedUntilMS = old.CommSyncSyncedUntilMS
+		}
+	}
 	ul, err := t.User.NewLogin(
 		ctx,
 		&database.UserLogin{
@@ -2179,7 +2213,7 @@ func (t *TwitterLogin) submitPINInput(ctx context.Context, input map[string]stri
 			RemoteProfile: *remoteProfile,
 		},
 		&bridgev2.NewLoginParams{
-			DeleteOnConflict:  true,
+			DeleteOnConflict:  false,
 			DontReuseExisting: false,
 			LoadUserLogin: func(ctx context.Context, login *bridgev2.UserLogin) error {
 				if t.client != nil {

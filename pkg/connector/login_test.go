@@ -170,7 +170,8 @@ func TestSubmitPINClientHTTPFailureIsRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SubmitUserInput() error = %v, want retry step", err)
 	}
-	if step == nil || step.StepID != LoginStepJuiceboxPIN || !strings.Contains(step.Instructions.Text, msgErrClientHTTPFailure.Message().Text) {
+	// CommSync: an account with no passcode yet gets the setup step id.
+	if step == nil || step.StepID != LoginStepJuiceboxPINSetup || !strings.Contains(step.Instructions.Text, msgErrClientHTTPFailure.Message().Text) {
 		t.Fatalf("SubmitUserInput() step = %#v, want retryable PIN step", step)
 	}
 	if login.client != client || login.loginHTTPTransport == nil {
@@ -337,10 +338,9 @@ func TestCreateLoginAcceptsSupportedFlows(t *testing.T) {
 			wantStepID: LoginStepIDCookies,
 		},
 		{
-			name:       "native",
-			flowID:     LoginFlowIDPassword,
-			wantType:   bridgev2.LoginStepTypeUserInput,
-			wantStepID: LoginStepIDCredentials,
+			name:        "native",
+			flowID:      LoginFlowIDPassword,
+			wantInvalid: true, // CommSync: the cookie flow only
 		},
 		{
 			name:        "unknown",
@@ -580,6 +580,7 @@ func TestCastleBrowserIdentityMismatchStopsBeforePOST(t *testing.T) {
 }
 
 func TestCredentialsBootstrapScriptFailureIsRetryable(t *testing.T) {
+	t.Skip("CommSync: no password sign-in; every sign-in request goes through CommSync Link, never a caller's transport")
 	const mainURL = "https://abs.twimg.com/responsive-web/client-web/main.abcdef.js"
 	const html = `<meta name="twitter-site-verification" content="verification-token"><script>{"country":"US","responsive_web_castle_public_key":{"value":"test-key"}};gt=123456789;{123:"ondemand.castle"};{123:"abcdef"}</script><script src="` + mainURL + `"></script>`
 	failScript := true

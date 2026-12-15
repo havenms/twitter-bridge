@@ -23,6 +23,8 @@ import (
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/id"
+
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 )
 
 type TwitterConnector struct {
@@ -40,6 +42,7 @@ var _ bridgev2.ProxyingNetwork = (*TwitterConnector)(nil)
 func (tc *TwitterConnector) Init(bridge *bridgev2.Bridge) {
 	initCapsOnce.Do(initCaps)
 	tc.br = bridge
+	commsync.Prepare(bridge)
 }
 
 func xchatRemoteEventHandled(result bridgev2.EventHandlingResult) bool {
@@ -47,6 +50,7 @@ func xchatRemoteEventHandled(result bridgev2.EventHandlingResult) bool {
 }
 
 func (tc *TwitterConnector) Start(_ context.Context) error {
+	commsync.RegisterRoutes(tc.br)
 	return nil
 }
 

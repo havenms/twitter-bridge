@@ -97,6 +97,14 @@ type UserLoginMetadata struct {
 	PinnedConversationIDs         []string `json:"pinned_conversation_ids,omitempty"`
 	PinnedConversationsSequenceID string   `json:"pinned_conversations_sequence_id,omitempty"`
 
+	// LinkLogin is the CommSync Link credential of the sign-in. Every X
+	// request of the login goes through the link with it.
+	LinkLogin string `json:"commsync_link_login,omitempty"`
+	// CommSyncSyncedUntilMS is the catch-up watermark: the start time of the
+	// last pass that read every changed conversation in full
+	// (pkg/commsync/catchup.go).
+	CommSyncSyncedUntilMS int64 `json:"commsync_synced_until_ms,omitempty"`
+
 	// Migration tracking fields
 	MigratedAt           *time.Time `json:"migrated_at,omitempty"`            // When encryption keys were first obtained via migration
 	PendingEncryptedSync bool       `json:"pending_encrypted_sync,omitempty"` // True if encrypted rooms need full backfill after migration

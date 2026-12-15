@@ -21,3 +21,8 @@ archive_tag:
 
 # Log X login responses at debug level. Only action paths and field names are kept, all other text is hashed.
 log_redacted_login_responses: false
+
+# CommSync Link gateway. Every X request of a sign-in goes through it, and a
+# program on the person's own computer makes the request. An https URL, or an
+# http URL to a loopback address. With no value, every X request fails.
+link_gateway_url: ""

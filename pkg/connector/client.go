@@ -76,6 +76,9 @@ type TwitterClient struct {
 	runtimeStarted bool
 	pollingLink    runtimeLink
 	xchatLink      runtimeLink
+
+	// commsync is the CommSync link and catch-up of the login (commsync.go).
+	commsync commsyncState
 }
 
 var _ bridgev2.NetworkAPI = (*TwitterClient)(nil)
@@ -95,6 +98,7 @@ func NewTwitterClient(login *bridgev2.UserLogin, connector *TwitterConnector, cl
 	client.SetXChatStateHandler(tc.noteXChatRuntime)
 	// Ensure current user ID is available even if cookies omit twid
 	client.SetCurrentUserID(ParseUserLoginID(login.ID))
+	tc.initCommSync()
 	tc.matrixParser = &format.HTMLParser{
 		TabsToSpaces:   4,
 		Newline:        "\n",
@@ -137,6 +141,10 @@ const (
 )
 
 func (tc *TwitterClient) Connect(ctx context.Context) {
+	// CommSync: the catch-up runs next to the connect, and a reconnect wait
+	// ends when the person's computer comes online.
+	tc.startCommSync()
+	ctx = tc.commsyncConnectCtx(ctx)
 	// Bridge startup waits for every NetworkAPI.Connect call, while inbox import may take minutes.
 	tc.startConnect(ctx, tc.connect)
 }
@@ -300,7 +308,7 @@ func (tc *TwitterClient) connect(ctx context.Context) {
 				retryLog.Msg("Failed to load messages page, retrying")
 				tc.userLogin.BridgeState.Send(status.BridgeState{
 					StateEvent: status.StateTransientDisconnect,
-					Error:      "twitter-load-error",
+					Error:      linkStateError(err, "twitter-load-error"),
 					Info: map[string]any{
 						"go_error": err.Error(),
 					},
@@ -660,6 +668,9 @@ func waitForXChatInboxRetry(ctx context.Context, delay time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	case <-twittermeow.ReconnectWake(ctx):
+		// CommSync: the person's computer came online; retry now.
+		return true
 	}
 }
 
@@ -828,6 +839,7 @@ func (tc *TwitterClient) saveUserLoginState(ctx context.Context) error {
 }
 
 func (tc *TwitterClient) Disconnect() {
+	tc.stopCommSync()
 	tc.cancelConnect()
 	tc.client.Disconnect()
 }

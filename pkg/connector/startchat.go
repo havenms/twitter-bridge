@@ -23,6 +23,10 @@ var (
 )
 
 func (tc *TwitterClient) ResolveIdentifier(ctx context.Context, identifier string, startChat bool) (*bridgev2.ResolveIdentifierResponse, error) {
+	// CommSync: a bare number is an X user id; a username keeps its "@".
+	if numericUserID.MatchString(identifier) {
+		return tc.resolveUserID(ctx, identifier, startChat)
+	}
 	identifier = strings.TrimPrefix(identifier, "@")
 	response, err := tc.client.Search(ctx, payload.SearchQuery{
 		Query:      identifier,

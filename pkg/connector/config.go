@@ -8,6 +8,8 @@ import (
 	up "go.mau.fi/util/configupgrade"
 	"gopkg.in/yaml.v3"
 	"maunium.net/go/mautrix/event"
+
+	"go.mau.fi/mautrix-twitter/pkg/commsync"
 )
 
 //go:embed example-config.yaml
@@ -25,6 +27,10 @@ type Config struct {
 
 	LogRedactedLoginResponses bool `yaml:"log_redacted_login_responses"`
 
+	// LinkGatewayURL is the CommSync Link gateway. Every X request goes
+	// through it; with no value, every X request fails.
+	LinkGatewayURL string `yaml:"link_gateway_url"`
+
 	displaynameTemplate *template.Template `yaml:"-"`
 }
 
@@ -41,7 +47,10 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 func (c *Config) PostProcess() error {
 	var err error
 	c.displaynameTemplate, err = template.New("displayname").Parse(c.DisplaynameTemplate)
-	return err
+	if err != nil {
+		return err
+	}
+	return commsync.ValidateGatewayURL(c.LinkGatewayURL)
 }
 
 func upgradeConfig(helper up.Helper) {
@@ -52,6 +61,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Str|up.Null, "pinned_tag")
 	helper.Copy(up.Str|up.Null, "archive_tag")
 	helper.Copy(up.Bool, "log_redacted_login_responses")
+	helper.Copy(up.Str, "link_gateway_url")
 }
 
 type DisplaynameParams struct {
