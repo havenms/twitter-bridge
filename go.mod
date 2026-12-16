@@ -14,6 +14,7 @@ require (
 	github.com/fxamacker/cbor/v2 v2.9.4
 	github.com/google/go-querystring v1.2.0
 	github.com/google/uuid v1.6.0
+	github.com/havenms/bridge-linktransport v0.2.0
 	github.com/imroc/req/v3 v3.56.0
 	github.com/openziti/secretstream v0.1.53
 	github.com/rs/zerolog v1.35.1
@@ -31,7 +32,6 @@ require (
 	github.com/andybalholm/brotli v1.2.2 // indirect
 	github.com/andybalholm/cascadia v1.3.4 // indirect
 	github.com/coreos/go-systemd/v22 v22.7.0 // indirect
-	github.com/havenms/bridge-linktransport v0.2.0 // indirect
 	github.com/icholy/digest v1.2.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
 	github.com/kr/text v0.1.0 // indirect
