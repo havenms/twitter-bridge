@@ -30,34 +30,38 @@ import (
 // RoomWait is how long a pass waits for the rooms of new chats.
 const RoomWait = time.Minute
 
-// WaitForRooms keeps the chats that have a room. It waits up to wait for
-// the rooms that the chat list resync is still making. A chat that gets no
-// room is one that the bridge does not bridge; it is logged and left out.
+// WaitForRooms waits up to wait, in all, for the rooms that the chat list
+// resync is still making. It keeps every chat, also one whose room is not
+// there by the deadline: that chat's catch-up then fails (no room yet), so
+// it holds the watermark and is read again after its retry wait. A changed
+// chat is never left out of a pass, because the pass would then move the
+// watermark past its messages.
 func WaitForRooms(ctx context.Context, bridge *bridgev2.Bridge, chats []Chat, wait time.Duration) ([]Chat, error) {
+	return waitForRooms(ctx, func(ctx context.Context, key networkid.PortalKey) (bool, error) {
+		portal, err := bridge.GetExistingPortalByKey(ctx, key)
+		return portal != nil && portal.MXID != "", err
+	}, chats, wait, 500*time.Millisecond)
+}
+
+func waitForRooms(ctx context.Context, hasRoom func(context.Context, networkid.PortalKey) (bool, error), chats []Chat, wait, poll time.Duration) ([]Chat, error) {
 	deadline := time.Now().Add(wait)
-	out := make([]Chat, 0, len(chats))
 	for _, chat := range chats {
-		for {
-			portal, err := bridge.GetExistingPortalByKey(ctx, chat.Key)
+		for time.Now().Before(deadline) {
+			ok, err := hasRoom(ctx, chat.Key)
 			if err != nil {
 				return nil, err
 			}
-			if portal != nil && portal.MXID != "" {
-				out = append(out, chat)
-				break
-			}
-			if time.Now().After(deadline) {
-				zerolog.Ctx(ctx).Warn().Str("portal_id", string(chat.Key.ID)).Msg("A changed chat has no room; the catch-up leaves it out")
+			if ok {
 				break
 			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(poll):
 			}
 		}
 	}
-	return out, nil
+	return chats, nil
 }
 
 // HasMessage is true when the bridge database holds a message.

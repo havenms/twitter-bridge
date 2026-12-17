@@ -24,11 +24,12 @@ package commsync
 // calls, the media (pbs, video, and ton hosts), the uploads, the event
 // stream, and the XChat WebSocket.
 //
-// The Juicebox realms are different. They hold the X Chat key backup. X
-// names them at sign-in (they are not X hosts and the list can change), and
-// a realm call carries a realm token, never an X cookie. The bridge calls a
-// realm that is not an X host itself (NewRealmClient). A realm on an X host
-// still goes through the link.
+// The Juicebox realm calls go through the link too (RealmTransport). The
+// realms hold the X Chat key backup, and X names them at sign-in. No realm
+// call leaves from the bridge, whatever its host, so a realm address can
+// never make the bridge box call a private address. The helper refuses a
+// realm host that is not on the egress list, and a realm call carries a
+// realm token, never an X cookie.
 //
 // This file is the only place that builds a transport. The test in
 // transport_guard_test.go fails on any other.

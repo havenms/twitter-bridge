@@ -345,7 +345,10 @@ func (tc *TwitterClient) collectChangedChats(ctx context.Context, inbox *respons
 		seen[id] = true
 		key, portal, err := tc.resolvePollingPortal(ctx, conv.ConversationID)
 		if err != nil {
-			zerolog.Ctx(ctx).Warn().Err(err).Str("conversation_id", conv.ConversationID).Msg("The catch-up found no portal for a conversation")
+			// The chat stays in the pass under its own key: its catch-up
+			// fails until the portal is there, so it holds the watermark.
+			zerolog.Ctx(ctx).Warn().Err(err).Str("conversation_id", conv.ConversationID).Msg("The catch-up found no portal for a conversation; it retries the chat")
+			*chats = append(*chats, commsync.Chat{Key: tc.MakePortalKeyFromID(conv.ConversationID), LastActivity: last, Data: &xChat{conversationID: id}})
 			continue
 		}
 		if portal == nil || portal.MXID == "" {
@@ -357,6 +360,10 @@ func (tc *TwitterClient) collectChangedChats(ctx context.Context, inbox *respons
 	return reached
 }
 
+// errNoRoom is the catch-up error of a changed chat that has no room yet.
+// The chat holds the watermark and is read again after its retry wait.
+var errNoRoom = errors.New("the conversation has no room yet")
+
 // catchUpPageSize is how many messages one page reads.
 const catchUpPageSize = 50
 
@@ -365,8 +372,12 @@ const catchUpPageSize = 50
 // one from the REST API.
 func (s xCatchUp) MessagesBefore(ctx context.Context, chat commsync.Chat, cursor string) (commsync.Page, error) {
 	portal, err := s.tc.connector.br.GetExistingPortalByKey(ctx, chat.Key)
-	if err != nil || portal == nil {
+	if err != nil {
 		return commsync.Page{}, err
+	}
+	if portal == nil || portal.MXID == "" {
+		// Never an empty page: the pass would count the chat as read.
+		return commsync.Page{}, errNoRoom
 	}
 	resp, err := s.tc.FetchMessages(ctx, bridgev2.FetchMessagesParams{
 		Portal: portal,

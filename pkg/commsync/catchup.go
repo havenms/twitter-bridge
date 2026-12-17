@@ -54,6 +54,8 @@ package commsync
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -83,6 +85,15 @@ const (
 	HistoryContentKey = "com.commsync.history"
 	// IncomingStateKey is the key of the incoming health in the bridge state.
 	IncomingStateKey = "com.commsync.incoming"
+
+	// ChatRetryFirst is the wait before a chat that failed is read again.
+	// Each further failure doubles it, up to ChatRetryMax.
+	ChatRetryFirst = 5 * time.Minute
+	// ChatRetryMax caps the wait between two reads of a failing chat.
+	ChatRetryMax = 6 * time.Hour
+	// ChatStuckAfter is the count of failures in a row after which a chat
+	// shows in the bridge state as one that holds the watermark.
+	ChatStuckAfter = 5
 
 	ReasonOnline    = "online"
 	ReasonReconnect = "reconnect"
@@ -151,7 +162,22 @@ type pass struct {
 	start time.Time
 	since time.Time
 	chats []Chat
+	// held is true when a chat of this pass failed or waits for its
+	// retry: the pass then ends without the watermark.
+	held bool
 }
+
+// chatFailure is the record of a chat whose catch-up fails. Only the loop
+// goroutine reads and writes it.
+type chatFailure struct {
+	count   int
+	first   time.Time
+	retryAt time.Time
+	lastErr string
+}
+
+// errChatPanic marks a panic in the catch-up of one chat.
+var errChatPanic = errors.New("the catch-up of a chat panicked")
 
 // Incoming runs the catch-up of one login.
 type Incoming struct {
@@ -168,6 +194,9 @@ type Incoming struct {
 	// resume is the pass that the last run did not finish. Only the loop
 	// goroutine reads and writes it.
 	resume *pass
+	// failing holds the chats whose catch-up failed, until one succeeds.
+	// Only the loop goroutine reads and writes it.
+	failing map[networkid.PortalKey]*chatFailure
 
 	health incomingHealth
 }
@@ -251,11 +280,11 @@ func (in *Incoming) loop(ctx context.Context, kick chan string, done chan struct
 		case <-timer.C:
 			reason = ReasonTimer
 		}
-		err := in.Run(ctx, reason)
+		err := in.runSafe(ctx, reason)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil && !errors.Is(err, ErrNotReady) {
+		if err != nil && !errors.Is(err, ErrNotReady) && !errors.Is(err, errChatsHeld) {
 			in.log.Warn().Err(err).Str("reason", reason).Msg("The catch-up did not finish; the next trigger goes on with it")
 		}
 		if !timer.Stop() {
@@ -291,18 +320,44 @@ func (in *Incoming) Run(ctx context.Context, reason string) error {
 		}
 		p = &pass{start: start, since: since, chats: chats}
 		in.resume = p
+		in.pruneFailing(ctx, chats)
 		log.Debug().Time("since", since).Int("chats", len(chats)).Msg("Catch-up pass started")
 	}
 	queued, missed := 0, 0
 	for len(p.chats) > 0 {
-		q, m, err := in.catchUpChat(ctx, p, p.chats[0])
+		chat := p.chats[0]
+		if f := in.failing[chat.Key]; f != nil && in.now().Before(f.retryAt) {
+			// The chat waits for its retry. It still holds the watermark.
+			p.held = true
+			p.chats = p.chats[1:]
+			continue
+		}
+		q, m, err := in.safeCatchUpChat(ctx, p, chat)
 		queued += q
 		missed += m
-		if err != nil {
+		if err != nil && in.stopsThePass(ctx, err) {
+			// The link, the session, or the loop ended: no other chat can
+			// succeed now. The pass goes on with this chat next time.
 			in.addMissed(ctx, missed)
 			return in.fail(ctx, err)
 		}
+		if err != nil {
+			// One chat fails. The others go on, and the watermark waits.
+			in.chatFailed(ctx, chat, err)
+			p.held = true
+		} else {
+			in.chatSucceeded(ctx, chat)
+		}
 		p.chats = p.chats[1:]
+	}
+	if p.held {
+		// No-misses rule: a chat that was not read keeps the watermark
+		// where it is. The next pass lists the chats again from it, so it
+		// also finds the chats that changed during this pass.
+		in.resume = nil
+		in.addMissed(ctx, missed)
+		log.Warn().Int("failing_chats", len(in.failing)).Int("queued", queued).Msg("Catch-up pass ended with chats that failed; the watermark stays")
+		return errChatsHeld
 	}
 	if err := in.src.SaveWatermark(ctx, p.start); err != nil {
 		in.addMissed(ctx, missed)
@@ -314,6 +369,120 @@ func (in *Incoming) Run(ctx context.Context, reason string) error {
 		log.Info().Int("queued", queued).Int("missed_by_stream", missed).Time("watermark", p.start).Msg("Catch-up pass brought messages that the bridge did not have")
 	}
 	return nil
+}
+
+// errChatsHeld is the result of a pass that read every chat it could, but
+// held the watermark for a chat that failed.
+var errChatsHeld = errors.New("chats failed; the watermark stays")
+
+// runSafe runs a pass, and turns a panic into an error: a panic in the
+// catch-up must never end the bridge process.
+func (in *Incoming) runSafe(ctx context.Context, reason string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			in.log.Error().Str("panic", fmt.Sprint(r)).Bytes("stack", debug.Stack()).Msg("The catch-up pass panicked")
+			err = fmt.Errorf("the catch-up pass panicked: %v", r)
+		}
+	}()
+	return in.Run(ctx, reason)
+}
+
+// safeCatchUpChat runs the catch-up of one chat, and turns a panic into a
+// failure of that chat.
+func (in *Incoming) safeCatchUpChat(ctx context.Context, p *pass, chat Chat) (queued, missed int, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			in.log.Error().Str("chat", string(chat.Key.ID)).Str("panic", fmt.Sprint(r)).Bytes("stack", debug.Stack()).Msg("The catch-up of a chat panicked")
+			queued, missed, err = 0, 0, fmt.Errorf("%w: %v", errChatPanic, r)
+		}
+	}()
+	return in.catchUpChat(ctx, p, chat)
+}
+
+// stopsThePass is true for an error that no other chat can avoid: an
+// expired session, a CommSync Link error (the computer went away), or the
+// end of the loop. Any other error belongs to one chat.
+func (in *Incoming) stopsThePass(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, ErrSessionExpired) {
+		return true
+	}
+	_, isLink := AsLinkError(err)
+	return isLink
+}
+
+// chatFailed records a failure of one chat and sets its next retry.
+func (in *Incoming) chatFailed(ctx context.Context, chat Chat, err error) {
+	if in.failing == nil {
+		in.failing = map[networkid.PortalKey]*chatFailure{}
+	}
+	now := in.now()
+	f := in.failing[chat.Key]
+	if f == nil {
+		f = &chatFailure{first: now}
+		in.failing[chat.Key] = f
+	}
+	f.count++
+	f.lastErr = err.Error()
+	wait := ChatRetryFirst
+	for i := 1; i < f.count && wait < ChatRetryMax; i++ {
+		wait *= 2
+	}
+	wait = min(wait, ChatRetryMax)
+	f.retryAt = now.Add(wait)
+	ev := in.log.Warn()
+	if f.count == ChatStuckAfter {
+		ev = in.log.Error()
+	}
+	ev.Err(err).Str("chat", string(chat.Key.ID)).Int("failures", f.count).Time("failing_since", f.first).Dur("retry_in", wait).
+		Msg("The catch-up of a chat failed; the watermark stays until it succeeds")
+	in.reportHeld(ctx)
+}
+
+// chatSucceeded clears the failure record of a chat.
+func (in *Incoming) chatSucceeded(ctx context.Context, chat Chat) {
+	if _, ok := in.failing[chat.Key]; !ok {
+		return
+	}
+	delete(in.failing, chat.Key)
+	in.reportHeld(ctx)
+}
+
+// pruneFailing drops the record of a chat that the new list no longer
+// names: the chat is gone (deleted, or a declined request), and it must
+// not hold the watermark.
+func (in *Incoming) pruneFailing(ctx context.Context, chats []Chat) {
+	if len(in.failing) == 0 {
+		return
+	}
+	listed := make(map[networkid.PortalKey]bool, len(chats))
+	for _, c := range chats {
+		listed[c.Key] = true
+	}
+	for key := range in.failing {
+		if !listed[key] {
+			delete(in.failing, key)
+		}
+	}
+	in.reportHeld(ctx)
+}
+
+// reportHeld puts the chats that failed ChatStuckAfter times or more in
+// the bridge state, so a held watermark is never silent.
+func (in *Incoming) reportHeld(ctx context.Context) {
+	stuck := 0
+	var since time.Time
+	for _, f := range in.failing {
+		if f.count < ChatStuckAfter {
+			continue
+		}
+		stuck++
+		if since.IsZero() || f.first.Before(since) {
+			since = f.first
+		}
+	}
+	if in.health.setHeld(stuck, since) {
+		in.src.HealthChanged(ctx)
+	}
 }
 
 func (in *Incoming) fail(ctx context.Context, err error) error {
@@ -411,6 +580,21 @@ type incomingHealth struct {
 	streamUpSince  time.Time
 	missedByStream int
 	lastMissedAt   time.Time
+	// heldChats is the count of chats that failed ChatStuckAfter times or
+	// more, and heldSince the first failure of the oldest one.
+	heldChats int
+	heldSince time.Time
+}
+
+// setHeld stores the held chats, and is true when they changed.
+func (h *incomingHealth) setHeld(n int, since time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.heldChats == n && h.heldSince.Equal(since) {
+		return false
+	}
+	h.heldChats, h.heldSince = n, since
+	return true
 }
 
 func (h *incomingHealth) streamUp(now time.Time) {
@@ -445,11 +629,18 @@ func (h *incomingHealth) addMissed(n int, now time.Time) {
 func (h *incomingHealth) info() map[string]any {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.missedByStream == 0 {
+	if h.missedByStream == 0 && h.heldChats == 0 {
 		return nil
 	}
-	return map[string]any{IncomingStateKey: map[string]any{
-		"missed_by_stream": h.missedByStream,
-		"last_missed_at":   h.lastMissedAt.UnixMilli(),
-	}}
+	info := map[string]any{}
+	if h.missedByStream > 0 {
+		info["missed_by_stream"] = h.missedByStream
+		info["last_missed_at"] = h.lastMissedAt.UnixMilli()
+	}
+	if h.heldChats > 0 {
+		// Chats whose catch-up keeps failing hold the watermark.
+		info["catch_up_held_chats"] = h.heldChats
+		info["catch_up_held_since"] = h.heldSince.UnixMilli()
+	}
+	return map[string]any{IncomingStateKey: info}
 }
